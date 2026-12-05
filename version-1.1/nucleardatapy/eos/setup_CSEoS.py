@@ -1681,7 +1681,8 @@ class setupCSEoS:
         Method which print outputs on terminal's screen.
         """
        
-        if nuda.env.verb: print("Enter print_outputs()")        
+        #if nuda.env.verb: 
+        print("Enter print_outputs()")        
         self.set_eos()
         print("- Printing output:")        
         print("See the information of Compact star layers:")
@@ -1733,7 +1734,8 @@ class setupCSEoS:
             print(f"*** \n Use full_outputs=True, during class initiation to see the boundaries and  available information in each layer\n ***")
             
             
-        if nuda.env.verb: print("Exit print_outputs()")
+        #if nuda.env.verb: 
+        print("Exit print_outputs()")
         
     def init_self( self ):
         self.models = {} 
