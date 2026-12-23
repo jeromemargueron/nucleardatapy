@@ -277,7 +277,15 @@ class CSEOSSampler:
 
     def sample_csm_random(self, eos_layers, config):
 
+        sampling_parameters = config.get("sampling_parameters", {}).copy()
+
+        # Seed priority: kwargs > sampling_parameters > random
         csm_seed = self.kwargs.get("csm_seed")
+
+        if csm_seed is None:
+            csm_seed = sampling_parameters.pop("seed", None)
+        else:
+            sampling_parameters.pop("seed", None)
 
         if csm_seed is None:
             csm_seed = int(self.rng.integers(0, 2**32 - 1))
@@ -286,8 +294,9 @@ class CSEOSSampler:
         layer["extrapolation_function"] = "csm_random"
 
         extrap_params = layer.setdefault("extrapolation_parameters", {})
-        extrap_params.update(self.sample_parameters(config.get("sampling_parameters", {})))
+        extrap_params.update(self.sample_parameters(sampling_parameters))
         extrap_params["seed"] = int(csm_seed)
+
         return eos_layers
 
     def sample_qm_linear(self, eos_layers, config):
@@ -609,13 +618,13 @@ class CSEOSSampler:
         plt.show()
         return fig
         
-    def plot_EoS(self, credible=None, n_curves=10):
+    def plot_EoS(self, credible=None, n_curves=10,xlim=None,ylim=None):
 
         if not self.eos_data:
             raise ValueError("No EoS data available.")
 
-        if credible is not None and credible not in (68, 90, 95):
-            raise ValueError("credible must be None, 68, 90 or 95.")
+        #if credible is not None and credible not in (68, 90, 95):
+            #raise ValueError("credible must be None, 68, 90 or 95.")
 
         rng = np.random.default_rng(100)
 
@@ -666,6 +675,10 @@ class CSEOSSampler:
             ax.set_xlabel(r"$\varepsilon$ [MeV/fm$^3$]")
             ax.set_ylabel(r"$P$ [MeV/fm$^3$]")
             ax.set_title("Equation of State")
+            if xlim:
+                ax.set_xlim(*xlim)
+            if ylim:
+                ax.set_ylim(*ylim)
 
             ax.legend()
             ax.grid(alpha=0.2, which="both")            
@@ -675,13 +688,13 @@ class CSEOSSampler:
         return fig, ax,credible_data
         
         
-    def plot_cs2(self, credible=None, n_curves=10):
+    def plot_cs2(self, credible=None, n_curves=10,fig=None,ax=None,color='tab:blue',xlim=None,ylim=None,save=True,fname='cs2_plot.png'):
 
         if not self.eos_data:
             raise ValueError("No EoS data available.")
 
-        if credible is not None and credible not in (68, 90, 95):
-            raise ValueError("credible must be None, 68, 90 or 95.")
+        #if credible is not None and credible not in (68, 90, 95):
+            #raise ValueError("credible must be None, 68, 90 or 95.")
 
         rng = np.random.default_rng(100)
 
@@ -689,25 +702,9 @@ class CSEOSSampler:
         n_plot = min(n_curves, len(eos_ids))
 
         selected = rng.choice(eos_ids, size=n_plot, replace=False)
-
-        fig, ax = plt.subplots(figsize=(6,4))
-
-        # Individual EoS curves
-        for eos_id in selected:
-
-            data = self.eos_data[eos_id]
-
-            den = np.asarray(data["den_tot"], dtype=float)
-            cs2 = np.asarray(data["cs2_tot"], dtype=float)
-
-            valid = np.isfinite(den) & np.isfinite(cs2) & (den > 0)
-
-            ax.plot( den[valid], cs2[valid],  alpha=0.45, lw=1       )
-
-   
         if credible is not None:
 
-            grid = np.linspace(0.001, 2.0, 100)
+            grid = np.linspace(0.2, 2.0, 100)
             curves = []
 
             for data in self.eos_data.values():
@@ -720,29 +717,54 @@ class CSEOSSampler:
         curves = np.asarray(curves)
 
         alpha = (100 - credible) / 2
-
         lower = np.nanpercentile(curves, alpha, axis=0)
         median = np.nanpercentile(curves, 50, axis=0)
         upper = np.nanpercentile(curves, 100 - alpha, axis=0)
 
-        valid = np.isfinite(lower) & np.isfinite(upper)
+        valid_grid = np.isfinite(lower) & np.isfinite(upper)
+        
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(6,4))
+            ax.plot(grid, median, lw=2, label="Median")
 
-        ax.fill_between(grid[valid],lower[valid],upper[valid], alpha=0.25, label=f"{credible}% SCI"        )
+            # Individual EoS curves
+            for eos_id in selected:
 
-        ax.plot(grid, median, lw=2, label="Median")
+                data = self.eos_data[eos_id]
+
+                den = np.asarray(data["den_tot"], dtype=float)
+                cs2 = np.asarray(data["cs2_tot"], dtype=float)
+
+                valid = np.isfinite(den) & np.isfinite(cs2) & (den > 0)
+
+                ax.plot( den[valid], cs2[valid],  alpha=0.45, lw=1 )
+
+   
+        
+
+        
+
+        ax.fill_between(grid[valid_grid],lower[valid_grid],upper[valid_grid], alpha=0.25,color=color, label=f"{credible}% SCI"        )
+
+       
 
         ax.set_xlabel(r"$n_B$ [fm$^{-3}$]")
         ax.set_ylabel(r"$c_s^2$")
         ax.set_title("Speed of Sound")
+        if xlim:
+            ax.set_xlim(*xlim)
+        if ylim:
+            ax.set_ylim(*ylim)
 
         ax.legend()
         ax.grid(alpha=0.2)
-        plt.savefig("cs2_plot.png", dpi=300, bbox_inches="tight")
+        if save:
+            plt.savefig(fname, dpi=300, bbox_inches="tight")
         plt.close()
 
         
         #plt.show()
-        credible_data={'den_grid':grid[valid],f"cs2_{credible}_lo":lower[valid],f"cs2_{credible}_up":upper[valid]}
+        credible_data={'den_grid':grid[valid_grid],f"cs2_{credible}_lo":lower[valid_grid],f"cs2_{credible}_up":upper[valid_grid]}
 
         return fig, ax,credible_data
 

@@ -366,6 +366,7 @@ class setupCSEoS:
                 if not hasattr(eos_function_class, key) or getattr(eos_function_class, key) is None:
                     raise ValueError( f"Function '{extrapolation_function_name}' did not provide a valid '{key}'.")
 
+
                     
             
         return eos_function_class
@@ -434,7 +435,7 @@ class setupCSEoS:
                     model_for_nuda = model_type
 
                     if model is not None and model.strip():
-                        print(f"Parameter '{param}' not found in '{model}'. "f"Using '{model_type}' instead.")
+                        if nuda.env.verb:print(f"Parameter '{param}' not found in '{model}'. "f"Using '{model_type}' instead.")
 
                     break
 
@@ -584,12 +585,7 @@ class setupCSEoS:
                 logpre_logeps = CubicSpline(np.log(eps), np.log(pre))
                 cs2_tr = pre_tr / eps_tr* logpre_logeps.derivative()(np.log(eps_tr))
 
-                parameters.update({
-                    "den_tr": den_tr,
-                    "eps_tr": eps_tr,
-                    "pre_tr": pre_tr,
-                    "mu_tr": mu_tr,
-                    "cs2_tr": cs2_tr})
+                parameters.update({"den_tr": den_tr,"eps_tr": eps_tr, "pre_tr": pre_tr,"mu_tr": mu_tr,"cs2_tr": cs2_tr})
                 
             # New function : Redefine the parameters accordingly
 
@@ -638,11 +634,11 @@ class setupCSEoS:
                     
             if eos_data_file is not None:
                 
-                mask = eos_data_file["den"] <= den_tr
+                mask = eos_data_file["den"] < den_tr
                 
                 if not self.full_outputs:
 
-                    mask = eos_data_file["den"] < den_tr
+                    #mask = eos_data_file["den"] < den_tr
                     mask_function = eos_function_data["den"] > den_tr
 
                     eos_data = { key: np.concatenate((eos_data_file[key][mask], [den_tr] if key == "den" else [pre_tr] if key == "pre" else [eps_tr],
@@ -1121,447 +1117,386 @@ class setupCSEoS:
         # Keep only layers with valid data.
         self.active_layers = active_layers
 
-        return transition_layer   
-        
-        
+        return transition_layer
+    def _cs2_from_eps_pre(self,eps,pre):
+        logeoflogp = PchipInterpolator(np.log(eps), np.log(pre))
+        gamma_segment = logeoflogp.derivative()(np.log(eps))
+        cs2_segment = pre / eps * gamma_segment
+        return cs2_segment
     
-    
-                
-        
     def EoS_Hybrid(self, Method=None):
-        """
-        Construct a hybrid EoS by applying one QM phase transition        to the previously constructed background EoS.
+        """Construct a hybrid EoS using one QM phase transition."""
 
-        The background eos may be:     1. nucleoninc EoS      2. YM + hadronic EoS
+        # Background EoS
+        required = ("den_tot", "pre_tot", "eps_tot")
+        if not all(hasattr(self, x) for x in required):
+            raise RuntimeError("Construct the background EoS first.")
 
-        The background eos must be constructed before using this.
-        """
+        den_bg, pre_bg, eps_bg = (np.asarray(getattr(self, x)).copy()
+                                  for x in required)
 
-        
-        
-        
-        required = ("den_tot","pre_tot","eps_tot")
+        if not (len(den_bg) == len(pre_bg) == len(eps_bg)):
+            raise ValueError("Inconsistent background EoS array lengths.")
+        if len(den_bg) < 2 or not all(np.all(np.isfinite(x)) for x in (den_bg, pre_bg, eps_bg)):
+            raise ValueError("Invalid background EoS arrays.")
+        if np.any(den_bg <= 0.) or np.any(pre_bg <= 0.) or np.any(eps_bg <= 0.):
+            raise ValueError("Background EoS values must be positive.")
 
-        if not all(hasattr(self, name) for name in required):
-            raise RuntimeError(
-                "The background EoS has not been constructed. "
-                "Call EoS_nucleonic() or EoS_YM() first."
-            )
+        mub_bg = (pre_bg + eps_bg) / den_bg
+        self.cs2_Q_branch = None
 
-        den_bg = np.asarray(self.den_tot).copy()
-        pre_bg = np.asarray(self.pre_tot).copy()
-        #rho_bg = np.asarray(self.rho_tot).copy()
-        eps_bg = np.asarray(self.eps_tot).copy()
+        mask_H = den_bg >= self.den_sat
+        den_H, pre_H, eps_H, mub_H = (x[mask_H] for x in
+                                       (den_bg, pre_bg, eps_bg, mub_bg))
+        order = np.argsort(den_H)
+        den_H, pre_H, eps_H, mub_H = (x[order] for x in
+                                       (den_H, pre_H, eps_H, mub_H))
 
-        mub_bg = np.asarray(self.mub_tot).copy()
-        
-        
-        
-        
-        valid_bg = den_bg >= self.den_sat
+        if len(den_H) < 2 or np.any(np.diff(den_H) <= 0.):
+            raise ValueError("Insufficient or non-monotonic hadronic EoS points.")
 
-        den_H = den_bg[valid_bg]
-        pre_H = pre_bg[valid_bg]
-        eps_H = eps_bg[valid_bg]
-        mub_H = mub_bg[valid_bg]
-        
-        
-        
-        phases = sorted(self.inner_core_phases.items(),key=lambda item: item[1]["phase_number"])
+        # Identify the QM phase
+        phases = sorted(self.inner_core_phases.items(),
+                        key=lambda x: x[1]["phase_number"])
+        qm_phases = [(k, p) for k, p in phases if p["type"].upper() == "QM"]
 
-        qm_phases = [(key, phase) for key, phase in phases if phase["type"].upper() == "QM"]
-
-        if len(qm_phases) == 0:
-            raise ValueError("No QM phase is configured.")
-
-        if len(qm_phases) > 1:
-            raise ValueError("Only one QM phase transition is currently supported.")
+        if len(qm_phases) != 1:
+            raise ValueError("Exactly one QM phase must be configured.")
 
         phase_key, qm_phase = qm_phases[0]
-        
-        if qm_phase['source'] == 'function':
-            QM_eos_extrapolation_function_name = qm_phase['model'].strip().lower()
-            
-            if  QM_eos_extrapolation_function_name not in self.QMEoS_functions :
-                #print(qm_phase['model'])
-                raise KeyError('In valid function for QM. See avilable models model.self.QMEoS_functions')
-            parameters=qm_phase.get("parameters", {})
-            
-            self.den_critical_H = parameters['den_tr_H']
-            self.delta_Den_pt =parameters['delta_den']
-            
-            if self.den_sat > self.den_critical_H:
-                raise ("no phase transition below saturation density is allowed ")
-            
-            if max(den_H) < self.den_critical_H:
-                raise ("The critical density is outside the density range ")
-            
-            
-            self.pre_critical_H = np.exp(PchipInterpolator(np.log(den_H), np.log(pre_H))(np.log(self.den_critical_H)))
+        source = qm_phase["source"]
 
-            self.eps_critical_H = np.exp(PchipInterpolator(np.log(den_H), np.log(eps_H))(np.log(self.den_critical_H )))
+        if source == "function":
+            model = qm_phase["model"].strip().lower()
+            if model not in self.QMEoS_functions:
+                raise KeyError(f"Unknown QM model '{model}'. Available: {self.QMEoS_functions}")
+        elif source == "file":
+            model = "file"
+        else:
+            raise ValueError(f"Unknown QM source: {source}")
 
-            self.mu_critical = (self.pre_critical_H + self.eps_critical_H ) /self.den_critical_H
-            
-            #self.rho_critical_H = self.eps_critical_H 
+        # Generate or load QM EoS
+        qm_parameters = dict(qm_phase.get("parameters", {}))
+
+        if source == "function" and model == "qm_linear":
+            self.den_critical_H = qm_parameters["den_tr_H"]
+            self.delta_Den_pt = qm_parameters["delta_den"]
+            alpha = qm_parameters.get("alpha")
+
+            if self.den_critical_H < self.den_sat or self.den_critical_H > den_H[-1]:
+                raise ValueError("The hadronic critical density is outside the valid range.")
+            if alpha is None or alpha <= 0.:
+                raise ValueError("alpha must be positive.")
+
+            self.pre_critical_H = np.exp(PchipInterpolator(
+                np.log(den_H), np.log(pre_H))(np.log(self.den_critical_H)))
+            self.eps_critical_H = np.exp(PchipInterpolator(
+                np.log(den_H), np.log(eps_H))(np.log(self.den_critical_H)))
+
             self.pre_critical = self.pre_critical_H
+            self.mu_critical = (self.pre_critical_H + self.eps_critical_H) / self.den_critical_H
+
+            qm_parameters.update({
+                "eps_tr_H": self.eps_critical_H,
+                "pre_critical": self.pre_critical,
+                "mu_critical": self.mu_critical
+            })
+            eos_QM = self._evaluate_eos_function(
+                self.QMEoS_functions[model], **qm_parameters)
+
+        elif source == "function":
+            eos_QM = self._evaluate_eos_function( self.QMEoS_functions[model], **qm_parameters)
             
 
-             
-            
-            
-            parameters.update({"eps_tr_H":self.eps_critical_H,"pre_critical":self.pre_critical,"mu_critical":self.mu_critical})
-            
-            
-            
-            eos_QM=self._evaluate_eos_function(self.QMEoS_functions[QM_eos_extrapolation_function_name], **parameters)
-            if eos_QM is None:
-                print("Valid QM EoS not found. Returning the hadronic EoS")
-                return self
-            for key in ("den", "pre", "eps"):
-                if not hasattr(eos_QM, key) or getattr(eos_QM, key) is None:
-                    raise ValueError(  f"Function '{extrapolation_function_name}' did not provide a valid '{key}'.")
-                    
-                    
-            eos_QM_data=pd.DataFrame({"den":eos_QM.den,"pre":eos_QM.pre,"eps":eos_QM.eps})            
-        
-            
-            if self.full_outputs:
-                qm_layer = f"inner_core_phase{qm_phase['phase_number']}"
-                self.data[qm_layer]=eos_QM_data
-            
-            
-                
-            
-            den_Q_branch = np.asarray(eos_QM.den)
-            pre_Q_branch =  np.asarray(eos_QM.pre)        
-            eps_Q_branch = np.asarray(eos_QM.eps)
-            mu_Q_branch = (pre_Q_branch + eps_Q_branch)/den_Q_branch
-            
-             
-            self.den_critical_Q = den_Q_branch[0]
-            self.eps_critical_Q = eps_Q_branch[0]            
-            self.delta_E= self.eps_critical_Q - self.eps_critical_H 
-            
-            
-            den_M = np.linspace(self.den_critical_H+0.005*self.den_critical_H , self.den_critical_Q-0.005*self.den_critical_Q, 20)
-            pre_M=np.zeros_like(den_M)+self.pre_critical_H
-            mu_M=np.zeros_like(den_M)+self.mu_critical
-            eps_M= den_M*self.mu_critical-self.pre_critical_H
-           
-            den_Q_branch  = np.concatenate((den_M, den_Q_branch ))
-            pre_Q_branch = np.concatenate((pre_M, pre_Q_branch ))
-            eps_Q_branch = np.concatenate((eps_M, eps_Q_branch ))
-            
-        
-        if qm_phase['source'] == 'file':
-        
+        else:
             if "data" not in qm_phase:
-                raise RuntimeError( f"Data for QM phase '{phase_key}' have not been loaded.")
+                raise RuntimeError(f"QM data for phase '{phase_key}' have not been loaded.")
+            eos_QM = qm_phase["data"]
 
-            values = qm_phase["data"]
-            den_Q = np.asarray(values["den"])
-            pre_Q = np.asarray(values["pre"])
-            eps_Q = np.asarray(values["eps"]) 
-            mub_Q = (eps_Q + pre_Q) / den_Q        
-            method = Method or self.PT_Method["method"]
-            parameters = self.PT_Method.get("parameters", {})
-            
-            
-            if method not in ["Maxwell", "MIM", "tanH_Interp"]:
-                raise KeyError(f"Invalid method for phase construction: {method}")
+        if eos_QM is None:
+            if nuda.env.verb:print("Valid QM EoS not found. Returning the previous EoS.")
+            return self
 
-            
+        if isinstance(eos_QM, dict):
+            den_Q, pre_Q, eps_Q = (np.asarray(eos_QM[k], dtype=float)
+                                   for k in ("den", "pre", "eps"))
+        else:
+            den_Q, pre_Q, eps_Q = (np.asarray(getattr(eos_QM, k), dtype=float)
+                                   for k in ("den", "pre", "eps"))
+        #print('MITEoS',den_Q, pre_Q, eps_Q )
+
+        # Validate and sort QM EoS
+        if not (len(den_Q) == len(pre_Q) == len(eps_Q)) or len(den_Q) < 2:
+            raise ValueError("Invalid QM EoS array lengths.")
+        if not all(np.all(np.isfinite(x)) for x in (den_Q, pre_Q, eps_Q)):
+            raise ValueError("QM EoS contains non-finite values.")
+        if any(np.any(x <= 0.) for x in (den_Q, pre_Q, eps_Q)):
+            raise ValueError("QM EoS values must be positive.")
+
+        order = np.argsort(den_Q)
+        den_Q, pre_Q, eps_Q = (x[order] for x in (den_Q, pre_Q, eps_Q))
+
+        if np.any(np.diff(den_Q) <= 0.):
+            raise ValueError("QM density must be strictly increasing.")
+
+        mub_Q = (pre_Q + eps_Q) / den_Q
+
+        if self.full_outputs:
+            qm_layer = f"inner_core_phase{qm_phase['phase_number']}"
+            self.data[qm_layer] = pd.DataFrame({
+                "den": den_Q, "pre": pre_Q, "eps": eps_Q
+            })
+
+        # Analytical qm_linear transition
+        if source == "function" and model == "qm_linear":
+            self.den_critical_Q = den_Q[0]
+            self.eps_critical_Q = eps_Q[0]
+            self.delta_E = self.eps_critical_Q - self.eps_critical_H
+
+            if self.den_critical_Q <= self.den_critical_H:
+                raise ValueError("QM critical density must exceed hadronic critical density.")
+
+            den_M = np.linspace(
+                self.den_critical_H * 1.005,
+                self.den_critical_Q * 0.995, 20)
+            pre_M = np.full_like(den_M, self.pre_critical_H)
+            eps_M = den_M * self.mu_critical - self.pre_critical_H
+
+            self.cs2_Q_branch = np.concatenate((
+                np.zeros_like(den_M),
+                np.full_like(den_Q, alpha)
+            ))
+            den_Q_branch = np.concatenate((den_M, den_Q))
+            pre_Q_branch = np.concatenate((pre_M, pre_Q))
+            eps_Q_branch = np.concatenate((eps_M, eps_Q))
+
+        else:
+            # All other QM models require a phase-transition method
+            if not hasattr(self, "PT_Method") or not self.PT_Method:
+                raise RuntimeError(f"QM model '{model}' requires a phase-transition method.")
+
+            method = Method or self.PT_Method.get("method")
+            PT_parameters = self.PT_Method.get("parameters", {})
+
+            if method not in ("Maxwell", "MIM", "tanH_Interp"):
+                raise KeyError(f"Unknown phase-transition method: {method}")
+
+            if method == "tanH_Interp":
+                raise NotImplementedError("tanH_Interp is not implemented yet.")
+
             if method == "MIM":
-                self.x_deltaP = parameters.get("x_deltaP")
-
+                self.x_deltaP = PT_parameters.get("x_deltaP")
                 if self.x_deltaP is None:
-                    self.x_deltaP =0.
-                    method= "Maxwell"
-                    raise RuntimeError("No Delta P is given for MIM construction.")
+                    raise RuntimeError("x_deltaP must be specified for MIM.")
 
-            elif method == "tanH_Interp":
-                self.den_critical_H = parameters.get("den_H")
-                self.den_critical_Q = parameters.get("den_Q")
+            # Check overlap between the hadronic and QM EoSs
+            if (np.max(mub_Q) < np.min(mub_H) or np.min(mub_Q) > np.max(mub_H)):
+                if nuda.env.verb:print("No common chemical-potential range. Returning previous EoS.")
+                return self
 
-                if self.den_critical_H is None or self.den_critical_Q is None:
-                    raise RuntimeError("Both den_H and den_Q must be given for tanH_Interp construction." )
-                    
-                if (self.den_critical_Q - self.den_critical_H)<=0. :
-                    raise RuntimeError("den_H > den_Q Not Acceptable." )
+            if (np.max(pre_Q) < np.min(pre_H) or np.min(pre_Q) > np.max(pre_H)):
+                if nuda.env.verb:print("No common pressure range. Returning previous EoS.")
+                return self
 
+            layers = {
+                "r1": {"pre": pre_H, "mub": mub_H},
+                "r2": {"pre": pre_Q, "mub": mub_Q}
+            }
+            Maxwell = nuda.eos.Maxwell_construction(layers)
+            Maxwell.muc_pc_intersection()
 
-            elif method == "Maxwell":
-                pass
+            if not Maxwell.check:
+                if nuda.env.verb:print("Maxwell intersection failed. Returning previous EoS.")
+                return self
 
-        
-        
+            self.mu_critical = Maxwell.mu_c
+            self.pre_critical = Maxwell.P_c
+            Pc = self.pre_critical
 
-            if len(den_H) < 2 or len(den_Q) < 2:
-                raise ValueError("Insufficient EoS points for the phase transition." )
-                
-            
-            if method =='tanH_Interp':
-            
-            
-                self.pre_critical = np.exp(PchipInterpolator(np.log(den_H), np.log(pre_H))(np.log(self.den_critical_H )))
+            nH, epsH = self.interpolate_at_pressure(Pc, den_H, pre_H, eps_H)
+            nQ, epsQ = self.interpolate_at_pressure(Pc, den_Q, pre_Q, eps_Q)
 
-                self.eps_critical_H = np.exp(PchipInterpolator(np.log(den_H), np.log(eps_H))(np.log(self.den_critical_H )))
+            self.den_critical_H, self.eps_critical_H = nH, epsH
+            self.den_critical_Q, self.eps_critical_Q = nQ, epsQ
 
-                self.mu_critical = (self.pre_critical + self.eps_critical_H ) /self.den_critical_H
-                
-                
-                raise NotImplementedError("not implimented Yet")
-            
-            
-            if method  in ["Maxwell",'MIM'] :
-                if (np.min(mub_Q) > np.max(mub_H) or np.max(mub_Q) < np.min(mub_H)):
-                    print("No common chemical-potential range between the hadronic and quark EoSs. Returning EoS upto previous layer" )
+            mask_Q = pre_Q > Pc
+            den_Q_branch = np.concatenate(([nQ], den_Q[mask_Q]))
+            pre_Q_branch = np.concatenate(([Pc], pre_Q[mask_Q]))
+            eps_Q_branch = np.concatenate(([epsQ], eps_Q[mask_Q]))
 
-                    return (self.den_tot,  self.pre_tot, self.rho_tot,  self.eps_tot )
+            order = np.argsort(den_Q_branch)
+            den_Q_branch, pre_Q_branch, eps_Q_branch = (
+                x[order] for x in (den_Q_branch, pre_Q_branch, eps_Q_branch))
+            mub_Q_branch = (pre_Q_branch + eps_Q_branch) / den_Q_branch
 
-                if ( np.min(pre_Q) > np.max(pre_H) or np.max(pre_Q) < np.min(pre_H)):
-                    print( "No common pressure range for the Maxwell construction."  )
+            if method == "Maxwell":
+                self.pre_critical_H = Pc
 
-                    return self 
-     
-            
-                core1_core2_layers = {'r1': {'pre': pre_H,'mub': mub_H}, 'r2': {'pre': pre_Q,'mub': mub_Q}}
-                Maxwell= nuda.eos.mix_phase_Classes.Maxwell_construction(core1_core2_layers)
-                Maxwell.muc_pc_intersection()
-
-                if not Maxwell.check:
-                    print("Maxwell construction failed. \n")
-                    print("Returning the hadronic EoS." )
-
+                if (self.den_critical_Q <= self.den_critical_H or
+                        self.eps_critical_Q <= self.eps_critical_H):
+                    if nuda.env.verb:print("Invalid Maxwell transition: non-positive density or energy jump.")
                     return self
 
-                # Transition chemical potential and pressure
-                self.mu_critical = Maxwell.mu_c
-                self.pre_critical = Maxwell.P_c
-                
-                
-                
-                #if method == 'Maxwell':
-                Pc = self.pre_critical
+                den_M = np.linspace(
+                    self.den_critical_H * 1.005,
+                    self.den_critical_Q * 0.995, 20)
+                pre_M = np.full_like(den_M, self.pre_critical_H)
+                eps_M = den_M * self.mu_critical - self.pre_critical_H
 
-                nH,  epsH = self.interpolate_at_pressure(self.pre_critical, den_H, pre_H,  eps_H)
-                self.den_critical_H = nH
-                #self.rho_critical_H = rhoH
-                self.eps_critical_H = epsH
+                cs2_Q = self._cs2_from_eps_pre(eps_Q_branch, pre_Q_branch)
+                self.cs2_Q_branch = np.concatenate((np.zeros_like(den_M), cs2_Q))
 
-                nQ, epsQ = self.interpolate_at_pressure(self.pre_critical, den_Q, pre_Q,  eps_Q)
+                den_Q_branch = np.concatenate((den_M, den_Q_branch))
+                pre_Q_branch = np.concatenate((pre_M, pre_Q_branch))
+                eps_Q_branch = np.concatenate((eps_M, eps_Q_branch))
 
-                self.den_critical_Q = nQ
-                self.eps_critical_Q = epsQ
+            else:  # MIM
+                valid_H = ((den_bg >= self.den_sat) & (pre_bg < self.pre_critical))
+                den_H_M, pre_H_M, eps_H_M = (x[valid_H] for x in
+                                              (den_bg, pre_bg, eps_bg))
+                mub_H_M = mub_bg[valid_H]
 
-    
-                
-                
-                mask_Q = pre_Q > Pc
+                order = np.argsort(den_H_M)
+                den_H_M, pre_H_M, eps_H_M, mub_H_M = (
+                    x[order] for x in (den_H_M, pre_H_M, eps_H_M, mub_H_M))
 
-                den_Q_branch = den_Q[mask_Q]
-                pre_Q_branch = pre_Q[mask_Q]
-                eps_Q_branch = eps_Q[mask_Q]
+                den_H_M = np.append(den_H_M, self.den_critical_H)
+                pre_H_M = np.append(pre_H_M, self.pre_critical)
+                eps_H_M = np.append(eps_H_M, self.eps_critical_H)
+                mub_H_M = np.append(mub_H_M, self.mu_critical)
 
-                # Insert the QM-side critical point.
-                den_Q_branch = np.append(nQ, den_Q_branch)
-                pre_Q_branch = np.append(Pc, pre_Q_branch)
-                eps_Q_branch = np.append(epsQ, eps_Q_branch)
+                layers = {
+                    "r1": {"pre": pre_H_M, "mub": mub_H_M, "den": den_H_M},
+                    "r2": {"pre": den_Q_branch * 0 + pre_Q_branch,
+                           "mub": mub_Q_branch, "den": den_Q_branch}
+                }
+                MIM = nuda.eos.MixedInterpolatePhase(
+                    layers, muc=self.mu_critical, Pc=self.pre_critical)
+                result_MIM = MIM.find_boundaries(x_deltaP=self.x_deltaP)
 
-                # Ensure increasing density order.
+                if not MIM.check_MIM or result_MIM is None:
+                    if nuda.env.verb:print("MIM construction failed. Returning previous EoS.")
+                    return self
+
+                self.alpha1, self.alpha2 = result_MIM["alpha1"], result_MIM["alpha2"]
+                self.pre_critical_H = result_MIM["P_H"]
+                self.den_critical_H = result_MIM["n_H"]
+                self.mu_H = result_MIM["mu_H"]
+                self.eps_critical_H = (
+                    self.mu_H * self.den_critical_H - self.pre_critical_H)
+
+                self.mu_Q = result_MIM["mu_Q"]
+                self.pre_critical_Q = result_MIM["P_Q"]
+                self.den_critical_Q = result_MIM["n_Q"]
+                self.eps_critical_Q = (
+                    self.mu_Q * self.den_critical_Q - self.pre_critical_Q)
+
+                if (self.den_critical_Q <= self.den_critical_H or
+                        self.eps_critical_Q <= self.eps_critical_H or
+                        self.mu_Q <= self.mu_H or
+                        self.pre_critical_Q <= self.pre_critical_H):
+                    if nuda.env.verb:print("Invalid MIM transition boundaries.")
+                    return self
+
+                mask_Q = ((pre_Q > self.pre_critical_Q) &
+                          (mub_Q > self.mu_Q) &
+                          (den_Q > self.den_critical_Q))
+                den_quark, pre_quark, eps_quark = (
+                    x[mask_Q] for x in (den_Q, pre_Q, eps_Q))
+
+                mueval = np.linspace(self.mu_H * 1.01, self.mu_Q, 20)
+                den_M, pre_M, eps_M = MIM.Pre_MIM_den_MIM_and_eps_MIM(
+                    mueval, self.alpha1, self.alpha2)
+
+                den_Q_branch = np.concatenate((den_M, den_quark))
+                pre_Q_branch = np.concatenate((pre_M, pre_quark))
+                eps_Q_branch = np.concatenate((eps_M, eps_quark))
+
                 order = np.argsort(den_Q_branch)
+                den_Q_branch, pre_Q_branch, eps_Q_branch = (
+                    np.asarray(x)[order] for x in
+                    (den_Q_branch, pre_Q_branch, eps_Q_branch))
 
-                den_Q_branch = den_Q_branch[order]
-                pre_Q_branch = pre_Q_branch[order]
-                eps_Q_branch = eps_Q_branch[order]
-                mub_Q_branch = (pre_Q_branch + eps_Q_branch ) / den_Q_branch
-                
-                if method == 'Maxwell':
-                    self.pre_critical_H= self.pre_critical
-                    
-                    
-                    if (self.den_critical_Q -self.den_critical_H) <=0.:
-                        print("n_Q < n_H. \n")
-                        print("Returning the hadronic EoS." )
-                        return self
-                    if (self.eps_critical_Q -self.eps_critical_H) <=0.:
-                        print("E_Q < E_H. \n")
-                        print("Returning the hadronic EoS." )
-                        return self
-                        
-                    den_M = np.linspace(self.den_critical_H+0.005*self.den_critical_H , self.den_critical_Q-0.005*self.den_critical_Q, 20)
-                    pre_M=np.zeros_like(den_M)+self.pre_critical_H
-                    mu_M=np.zeros_like(den_M)+self.mu_critical
-                    eps_M= den_M*self.mu_critical-self.pre_critical_H
-                    
-                    den_Q_branch  = np.concatenate((den_M, den_Q_branch ))
-                    pre_Q_branch = np.concatenate((pre_M, pre_Q_branch ))
-                    eps_Q_branch = np.concatenate((eps_M, eps_Q_branch ))
-                    
-                    
-                
-                if method == 'MIM':
-                    valid_bg = ((den_bg >= self.den_sat) & (pre_bg < self.pre_critical))
+                self.cs2_Q_branch = self._cs2_from_eps_pre(
+                    eps_Q_branch, pre_Q_branch)
 
-                    den_H = den_bg[valid_bg]
-                    pre_H = pre_bg[valid_bg]
-                    #rho_H = rho_bg[valid_bg]
-                    eps_H = eps_bg[valid_bg]
-                    mub_H = mub_bg[valid_bg]
-                    
-                    den_H = np.append(den_H, self.den_critical_H)
-                    pre_H = np.append(pre_H, self.pre_critical)
-                    eps_H = np.append(eps_H, self.eps_critical_H)
-                    mub_H = np.append(mub_H, self.mu_critical)
-                    
-                
-                    
-                
-                
-                    core1_core2_layers = {'r1': {'pre': pre_H,'mub': mub_H,'den':den_H}, 'r2': {'pre': pre_Q_branch,'mub': mub_Q_branch,'den':den_Q_branch}}
-                    MIM = nuda.eos.mix_phase_Classes.MixedInterpolatePhase(core1_core2_layers,muc=self.mu_critical,Pc=self.pre_critical)
-                    result_MIM = MIM.find_boundaries(x_deltaP=self.x_deltaP)
-                    if not MIM.check_MIM:
-                        print("MIM failed : Returing the Hadronic EoS")
-                        return self 
-                    if result_MIM is None:
-                        print("MIM failed : Returing the Hadronic EoS")
-                        return self
-                        
-                    
-                        
-                    self.alpha1=  result_MIM['alpha1']
-                    self.alpha2= result_MIM['alpha2']               
-                    
-                    self.pre_critical_H= result_MIM['P_H']
-                    self.den_critical_H= result_MIM['n_H']
-                    self.mu_H= result_MIM['mu_H']
-                    
-                    self.eps_critical_H= self.mu_H * self.den_critical_H - self.pre_critical
-                    
-                    self.mu_Q= result_MIM['mu_Q']
-                    self.pre_critical_Q =  result_MIM['P_Q']
-                    self.den_critical_Q = result_MIM['n_Q']
-                    self.eps_critical_Q= self.mu_Q * self.den_critical_Q- self.pre_critical_Q
-                    
-                    
-                        
-                    if (self.den_critical_Q -self.den_critical_H) <=0.:
-                        return self
-                    if (self.eps_critical_Q -self.eps_critical_H) <=0.:
-                        return self
-                    if (self.mu_Q -self.mu_H) <=0.:
-                        return self
-                    if (self.pre_critical_Q -self.pre_critical_H) <=0.:
-                        return self
-                    
-                    
-                    
-                    
-                    mask_quark = ((pre_Q > self.pre_critical_Q) & (mub_Q > self.mu_Q) &  (den_Q >self.den_critical_Q))
+        # Validate final QM branch
+        if not (len(den_Q_branch) == len(pre_Q_branch) == len(eps_Q_branch)):
+            raise ValueError("Inconsistent final QM branch arrays.")
+        if len(den_Q_branch) == 0 or not all(
+                np.all(np.isfinite(x)) for x in
+                (den_Q_branch, pre_Q_branch, eps_Q_branch)):
+            raise ValueError("Invalid final QM branch.")
+        if any(np.any(x <= 0.) for x in (den_Q_branch, pre_Q_branch, eps_Q_branch)):
+            raise ValueError("Final QM branch values must be positive.")
 
-               
-                    den_quark = den_Q[mask_quark].copy()
-                    pre_quark = pre_Q[mask_quark].copy()
-                   
-                    eps_quark = eps_Q[mask_quark].copy()
-                    mub_quark = mub_Q[mask_quark].copy()
+        if self.cs2_Q_branch is not None and len(self.cs2_Q_branch) != len(den_Q_branch):
+            raise ValueError("Sound-speed array does not match the QM branch.")
 
-                    mueval = np.linspace(self.mu_H+0.01*self.mu_H , self.mu_Q, 20)
+        # Assemble hybrid EoS
+        mask_H = ((pre_bg < self.pre_critical_H) &
+                  (den_bg < self.den_critical_H) &
+                  (eps_bg < self.eps_critical_H))
 
-                    den_M, pre_M, eps_M = (MIM.Pre_MIM_den_MIM_and_eps_MIM(mueval, self.alpha1, self.alpha2))
-                    den_M = np.asarray(den_M)
-                    pre_M = np.asarray(pre_M)
-                    eps_M = np.asarray(eps_M)
-                    
-                    den_Q_branch  = np.concatenate((den_M, den_quark))
-                    pre_Q_branch= np.concatenate((pre_M, pre_quark))
-                    eps_Q_branch = np.concatenate((eps_M, eps_quark))
-                    
-                    order = np.argsort(den_Q_branch)
+        den_H = np.append(den_bg[mask_H], self.den_critical_H)
+        pre_H = np.append(pre_bg[mask_H], self.pre_critical_H)
+        eps_H = np.append(eps_bg[mask_H], self.eps_critical_H)
 
-                    den_Q_branch = den_Q_branch[order]
-                    pre_Q_branch = pre_Q_branch[order]
-                    eps_Q_branch = eps_Q_branch[order]
-       
-        if len(den_Q_branch) == 0 or len(pre_Q_branch) != len(den_Q_branch) or  len(eps_Q_branch) != len(den_Q_branch) :
-            return self
-        if not all(np.all(np.isfinite(arr)) for arr in [den_Q_branch, pre_Q_branch,eps_Q_branch]):
-            return self
-        if any(np.any(arr <= 0.) for arr in [den_Q_branch, pre_Q_branch, eps_Q_branch]):
-            return self
-        
-        
-        
-        
-                   
-        mask_H = ((pre_bg < self.pre_critical_H) & (den_bg < self.den_critical_H) & (eps_bg < self.eps_critical_H) )
-
-        den_H = den_bg[mask_H]
-        pre_H = pre_bg[mask_H]
-        eps_H = eps_bg[mask_H]
-        
-        den_H = np.append(den_H, self.den_critical_H)
-        pre_H = np.append(pre_H, self.pre_critical_H)
-        eps_H = np.append(eps_H, self.eps_critical_H)
-        
         self.den_tot = np.concatenate((den_H, den_Q_branch))
         self.pre_tot = np.concatenate((pre_H, pre_Q_branch))
         self.eps_tot = np.concatenate((eps_H, eps_Q_branch))
         self.mub_tot = (self.pre_tot + self.eps_tot) / self.den_tot
-        
-        
-        
-        
-        if not self.full_outputs :
-            return self 
-        if self.full_outputs :
-            self.rho_tot =self.eps_tot
-            self.rho_critical_H= self.eps_critical_H
-            self.rho_critical_Q= self.eps_critical_Q 
-            rho_Q_branch = eps_Q_branch
-            
-            self.update_layers(self.pre_critical_H, self.den_critical_H,self.eps_critical_H )
-            qm_layer = f"inner_core_phase{qm_phase['phase_number']}"
-            
-            #for quantity, array in (("den", den_Q_branch[den_Q_branch>=self.den_critical_Q]), ("pre", pre_Q_branch[den_Q_branch>=self.den_critical_Q]), 
-            #("rho", rho_Q_branch[den_Q_branch>=self.den_critical_Q]), ("eps", eps_Q_branch[den_Q_branch>=self.den_critical_Q])):
-               # setattr(self, f"{quantity}_{qm_layer}", np.asarray(array).copy())
-                
-                
-            for quantity, array in (("den", den_Q_branch), ("pre", pre_Q_branch), ("rho", rho_Q_branch), ("eps", eps_Q_branch)):
-                setattr(self, f"{quantity}_{qm_layer}", np.asarray(array).copy())
 
-            
-            self._update_layer_boundaries(qm_layer)
-            layers = []
-            
-            for layer in reversed(self.active_layers):
-                if layer != qm_layer and getattr(self, f"den_{layer}", None) is not None and len(getattr(self, f"den_{layer}")) > 0:
-                    layers.append(layer)
-            
-            layers.append(qm_layer)
-            self.active_layers=layers
-          
-            self.data_after_eos_construction = {
-                layer: self._get_layer_data(layer)
-                for layer in layers
-                if layer in self.boundaries
-            }
-            df={"den":den_M,"pre":pre_M,"eps":eps_M}
-            self.data_after_eos_construction['Mixed_Phase']=pd.DataFrame(df)
-            self.boundaries['Mixed_Phase']={
-                key:np.array([ np.min(df[key]),   np.max(df[key]) ]) for key in ["den","pre","eps"]}
-            self._update_transition_densities()
+        if self.cs2_Q_branch is not None:
+            self.cs2_tot = np.concatenate((
+                self._cs2_from_eps_pre(eps_H, pre_H), self.cs2_Q_branch))
+
+        # Full outputs
+        if not self.full_outputs:
             return self
 
+        self.rho_tot = self.eps_tot
+        self.rho_critical_H = self.eps_critical_H
+        self.rho_critical_Q = self.eps_critical_Q
 
-        
-        
+        self.update_layers(
+            self.pre_critical_H, self.den_critical_H, self.eps_critical_H)
 
+        qm_layer = f"inner_core_phase{qm_phase['phase_number']}"
+        for key, array in (("den", den_Q_branch), ("pre", pre_Q_branch),
+                           ("rho", eps_Q_branch), ("eps", eps_Q_branch)):
+            setattr(self, f"{key}_{qm_layer}", np.asarray(array).copy())
+
+        self._update_layer_boundaries(qm_layer)
+
+        layers = [layer for layer in reversed(self.active_layers)
+                  if layer != qm_layer
+                  and getattr(self, f"den_{layer}", None) is not None
+                  and len(getattr(self, f"den_{layer}")) > 0]
+        layers.append(qm_layer)
+        self.active_layers = layers
+
+        self.data_after_eos_construction = {
+            layer: self._get_layer_data(layer)
+            for layer in layers if layer in self.boundaries
+        }
+
+        self.data_after_eos_construction["Mixed_Phase"] = pd.DataFrame({"den": den_M, "pre": pre_M, "eps": eps_M})
+        self.boundaries["Mixed_Phase"] = {
+            key: np.array([np.min(val), np.max(val)])
+            for key, val in (("den", den_M), ("pre", pre_M), ("eps", eps_M))
+        }
+
+        self._update_transition_densities()
         return self
+    
         
+        
+    
+    
+                
+        
+            
         
     def _necessary_eos_checks(self):
     
@@ -1599,12 +1534,13 @@ class setupCSEoS:
             
             raise ValueError(f"Pressure must be non-decreasing (dp >= 0).")
         
-        try:
-            logeoflogp = PchipInterpolator(np.log(self.eps_tot), np.log(self.pre_tot))
-            self.gamma_tot = logeoflogp.derivative()(np.log(self.eps_tot))
-            self.cs2_tot = self.pre_tot / self.eps_tot * self.gamma_tot 
-        except:
-            raise ValueError("Speed of Sound calculation failed: Invalid EoS")
+        if self.cs2_tot is None:        
+            try:                
+                logeoflogp = PchipInterpolator(np.log(self.eps_tot), np.log(self.pre_tot))
+                self.gamma_tot = logeoflogp.derivative()(np.log(self.eps_tot))
+                self.cs2_tot = self.pre_tot / self.eps_tot * self.gamma_tot 
+            except:
+                raise ValueError("Speed of Sound calculation failed: Invalid EoS")
             
         mask_cs2_acausal = self.cs2_tot > 1.
 
@@ -1681,8 +1617,7 @@ class setupCSEoS:
         Method which print outputs on terminal's screen.
         """
        
-        #if nuda.env.verb: 
-        print("Enter print_outputs()")        
+        if nuda.env.verb: print("Enter print_outputs()")        
         self.set_eos()
         print("- Printing output:")        
         print("See the information of Compact star layers:")
@@ -1734,8 +1669,7 @@ class setupCSEoS:
             print(f"*** \n Use full_outputs=True, during class initiation to see the boundaries and  available information in each layer\n ***")
             
             
-        #if nuda.env.verb: 
-        print("Exit print_outputs()")
+        if nuda.env.verb: print("Exit print_outputs()")
         
     def init_self( self ):
         self.models = {} 
@@ -1751,7 +1685,12 @@ class setupCSEoS:
         self.rho_tot = None
         self.mub_tot = None        
         self.cs2_tot = None
+        self.cs2_Q_branch =None
         self.nuclear_unit =True
+        self.pre_critical =None
+        self.mu_critical = None
+        
+        
         self.den_sat = nuda.cst.nsat
         self.den_unit = 'fm$^{-3}$'
         self.eps_unit = 'MeV fm$^{-3}$'
@@ -1763,7 +1702,7 @@ class setupCSEoS:
         self.layers = ["inner_core","outer_core", "inner_crust","outer_crust","atmosphere"]
         self.nucleonic_layers = ["outer_core","inner_crust","outer_crust","atmosphere"]
         self.agnostic_extrapolation_functions= {"csm_random":nuda.eos.CSMrandom}
-        self.QMEoS_functions = {"qm_linear":nuda.eos.QM_linear} ## currently only applicable to QM_linear
+        self.QMEoS_functions = {"qm_linear":nuda.eos.QM_linear,"mitb":nuda.eos.setupMITB} ## currently only applicable to QM_linear
 
 
         for layer in self.layers:
@@ -1776,4 +1715,5 @@ class setupCSEoS:
                     
                 
             
+
 

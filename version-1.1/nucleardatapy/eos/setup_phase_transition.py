@@ -94,6 +94,11 @@ class Maxwell_construction:
 
         mu_grid = np.geomspace(mu_min, mu_max, 500)
         diff_grid = diff(mu_grid)
+        
+        if diff_grid[0] <= 0:      # P_H <= P_Q already: quarks favoured at the start
+            self.check = False
+            self.mu_c = self.P_c = None
+            return None
         #print(mu_grid,diff_grid)
         
         idx = np.where(np.diff(np.sign(diff_grid)) <= -1.9)[0]
@@ -590,10 +595,12 @@ class QM_linear:
         self.alpha = parameters.get("alpha")
         self.mu_critical = parameters.get("mu_critical")
         den_max=parameters.get("den_max")
+        npoints = parameters.get("npoints")
         #self.den_sat = cst.nsat
         self.den_max = 20. * nuda.cst.nsat if den_max is None else den_max
         self.check_Qmlinear = False
         self.eos_data =None
+        self.npoints = 100 if npoints is None else npoints
 
     def liner_EoS(self):
         self.den_Q_pt = self.den_tr_H + self.delta_den
@@ -604,7 +611,7 @@ class QM_linear:
             return None
 
         eps_star = self.eps_tr_H + self.deltaE - self.pre_critical / self.alpha
-        self.den = np.linspace(self.den_Q_pt, self.den_max, 100)
+        self.den = np.linspace(self.den_Q_pt, self.den_max, self.npoints)
 
         eps1 = self.alpha / (self.alpha + 1.) * eps_star
         eps2 = self.eps_tr_H + self.deltaE - self.alpha / (self.alpha + 1.) * eps_star

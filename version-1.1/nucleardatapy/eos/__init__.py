@@ -11,3 +11,4 @@ from nucleardatapy.eos.setup_CSEoS import *
 from nucleardatapy.eos.setup_phase_transition import *
 from nucleardatapy.eos.setup_agnostic_CSM import *
 from nucleardatapy.eos.setup_CSEOS_Sampler  import *
+from nucleardatapy.eos.setup_QM_MITB import *
